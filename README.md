@@ -15,7 +15,7 @@
 
 ## How it works
 
-The daemon reads key presses and stores them as scancodes. On your trigger it erases the typed text, switches the layout by index over niri IPC and replays the same scancodes in the new layout. Repeat the gesture to undo the conversion. It never grabs the keyboard: if the daemon dies, your keyboard keeps working.
+The daemon runs as a systemd user service and accesses input devices through a udev uaccess rule. It reads key presses and stores them as scancodes. On your trigger it erases the typed text, switches to the next layout via niri IPC and replays the same scancodes in the new layout. It never grabs the keyboard, so your keyboard keeps working if the daemon dies.
 
 ## Install
 
@@ -23,23 +23,43 @@ The daemon reads key presses and stores them as scancodes. On your trigger it er
 cargo install niri-punto && niri-punto setup
 ```
 
-Or in your Nix flake:
+Or on NixOS with flakes:
 
 ```nix
 {
-  inputs.niri-punto.url = "github:qam1s/niri-punto";
-  ...
-  modules = [inputs.niri-punto.nixosModules.default];
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    niri-punto.url = "github:qam1s/niri-punto";
+  };
+
+  outputs = { nixpkgs, niri-punto, ... }: {
+    nixosConfigurations.host = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        ./configuration.nix
+        niri-punto.nixosModules.default
+        { services.niri-punto.enable = true; }
+      ];
+    };
+  };
 }
 ```
 
 ## Usage
 
-| Gesture        | Action                                                       |
-| -------------- | ------------------------------------------------------------ |
-| Mod            | Convert word or switch layout when empty (incl. after space) |
-| Double Shift   | Convert phrase                                               |
-| Repeat gesture | Undo previous conversion                                     |
+| Trigger      | Subcommand                      | State -> Action                                                                   |
+| ------------ | ------------------------------- | --------------------------------------------------------------------------------- |
+| Mod          | `convert-word-or-switch-layout` | trailing word -> convert word <br>empty or after Space/Enter/Tab -> switch layout |
+| Double Shift | `convert-phrase`                | phrase -> convert phrase                                                          |
+
+You can also bind these actions to your own keys in `~/.config/niri/config.kdl`:
+
+```kdl
+binds {
+    Mod+A { spawn "niri-punto" "convert-word-or-switch-layout"; }
+    Mod+B { spawn "niri-punto" "convert-phrase"; }
+}
+```
 
 ## License
 
