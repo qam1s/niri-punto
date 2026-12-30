@@ -1,12 +1,10 @@
 pub const DOUBLE_SHIFT_WINDOW_MS: u64 = 400;
-pub const UNDO_WINDOW_MS: u64 = 3000;
 pub const DEBOUNCE_MS: u64 = 30;
 pub const TAP_WINDOW_MS: u64 = 300;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TimingConfig {
     pub double_shift_ms: u64,
-    pub undo_ms: u64,
     pub debounce_ms: u64,
     pub pending_ms: u64,
     pub tap_ms: u64,
@@ -16,7 +14,6 @@ impl Default for TimingConfig {
     fn default() -> Self {
         Self {
             double_shift_ms: DOUBLE_SHIFT_WINDOW_MS,
-            undo_ms: UNDO_WINDOW_MS,
             debounce_ms: DEBOUNCE_MS,
             pending_ms: PENDING_TIMEOUT_MS,
             tap_ms: TAP_WINDOW_MS,
@@ -61,7 +58,6 @@ pub enum GestureKind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Gesture {
     pub kind: GestureKind,
-    pub undo: bool,
 }
 
 pub const PENDING_TIMEOUT_MS: u64 = 2000;
@@ -69,8 +65,8 @@ pub const PENDING_TIMEOUT_MS: u64 = 2000;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PendingGesture {
     pub kind: GestureKind,
-    pub undo: bool,
     pub tap: bool,
+    pub deferred_control: bool,
     deadline_ms: u64,
 }
 
@@ -78,8 +74,8 @@ impl PendingGesture {
     pub fn new(gesture: Gesture, now_ms: u64, timeout_ms: u64) -> Self {
         Self {
             kind: gesture.kind,
-            undo: gesture.undo,
             tap: false,
+            deferred_control: false,
             deadline_ms: now_ms.saturating_add(timeout_ms),
         }
     }
@@ -123,7 +119,6 @@ pub struct TriggerMachine {
     pair_base: GestureKind,
     binds: Vec<Bind>,
     timing: TimingConfig,
-    last_gesture: Option<(GestureKind, u64)>,
 }
 
 impl TriggerMachine {
@@ -143,7 +138,6 @@ impl TriggerMachine {
             pair_base: GestureKind::Word,
             binds: Vec::new(),
             timing: TimingConfig::default(),
-            last_gesture: None,
         }
     }
 
@@ -187,15 +181,13 @@ impl TriggerMachine {
         PendingGesture::new(gesture, now_ms, self.timing.pending_ms)
     }
 
-    pub fn bind(&mut self, scancode: u16, now_ms: u64) -> Option<Gesture> {
+    pub fn bind(&mut self, scancode: u16) -> Option<Gesture> {
         let kind = self
             .binds
             .iter()
             .find(|bind| bind.scancode == scancode && self.mods_match(bind.mods))?
             .kind;
-        let undo = matches!(self.last_gesture, Some((k, t)) if k == kind && now_ms.saturating_sub(t) <= self.timing.undo_ms);
-        self.last_gesture = Some((kind, now_ms));
-        Some(Gesture { kind, undo })
+        Some(Gesture { kind })
     }
 
     fn mods_match(&self, mods: ModSet) -> bool {
@@ -271,9 +263,7 @@ impl TriggerMachine {
                     } else {
                         self.pair_base
                     };
-                    let undo = matches!(self.last_gesture, Some((k, t)) if k == kind && now_ms.saturating_sub(t) <= self.timing.undo_ms);
-                    self.last_gesture = Some((kind, now_ms));
-                    Some(Gesture { kind, undo })
+                    Some(Gesture { kind })
                 }
                 _ => {
                     self.first_press_ms = Some(now_ms);
@@ -315,10 +305,7 @@ impl TriggerMachine {
                             && !self.shift_held()
                             && now_ms.saturating_sub(pressed_at) <= self.timing.tap_ms =>
                     {
-                        let kind = base;
-                        let undo = matches!(self.last_gesture, Some((k, t)) if k == kind && now_ms.saturating_sub(t) <= self.timing.undo_ms);
-                        self.last_gesture = Some((kind, now_ms));
-                        Some(Gesture { kind, undo })
+                        Some(Gesture { kind: base })
                     }
                     _ => None,
                 },
@@ -378,7 +365,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         );
     }
@@ -393,7 +379,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         );
     }
@@ -416,7 +401,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         ));
     }
@@ -430,7 +414,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Phrase,
-                undo: false
             })
         );
     }
@@ -444,7 +427,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         );
         assert_eq!(release(&mut m, Key::CtrlLeft, T + 500), None);
@@ -463,55 +445,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    #[test]
-    fn repeated_gesture_is_undo() {
-        let mut m = TriggerMachine::new();
-        let first = double_shift(&mut m, T);
-        assert!(matches!(first, Some(Gesture { undo: false, .. })));
-        release(&mut m, Key::ShiftLeft, T + 200);
-        let second = double_shift(&mut m, T + 500);
-        assert_eq!(
-            second,
-            Some(Gesture {
-                kind: GestureKind::Word,
-                undo: true
-            })
-        );
-    }
-
-    #[test]
-    fn different_gesture_is_not_undo_but_resets_chain() {
-        let mut m = TriggerMachine::new();
-        let first = double_shift(&mut m, T);
-        assert!(matches!(first, Some(Gesture { undo: false, .. })));
-        release(&mut m, Key::ShiftLeft, T + 200);
-        assert_eq!(press(&mut m, Key::ShiftLeft, T + 500), None);
-        let phrase = press(&mut m, Key::ShiftRight, T + 600);
-        assert_eq!(
-            phrase,
-            Some(Gesture {
-                kind: GestureKind::Phrase,
-                undo: false
-            })
-        );
-    }
-
-    #[test]
-    fn undo_window_expiry_clears_undo() {
-        let mut m = TriggerMachine::new();
-        let first = double_shift(&mut m, T);
-        assert!(matches!(first, Some(Gesture { undo: false, .. })));
-        release(&mut m, Key::ShiftLeft, T + 200);
-        let late = double_shift(&mut m, T + UNDO_WINDOW_MS + 1000);
-        assert_eq!(
-            late,
-            Some(Gesture {
-                kind: GestureKind::Word,
-                undo: false
-            })
-        );
     }
 
     #[test]
@@ -536,7 +469,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         ));
     }
@@ -553,7 +485,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         ));
         let mut m = TriggerMachine::new();
@@ -565,7 +496,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         ));
     }
@@ -602,7 +532,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         ));
     }
@@ -650,7 +579,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         );
     }
@@ -708,25 +636,9 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         );
         assert_eq!(release(&mut m, Key::CtrlLeft, T + 200), None);
-    }
-
-    #[test]
-    fn repeated_mod_tap_undoes() {
-        let mut m = TriggerMachine::new();
-        let first = mod_tap(&mut m, T);
-        assert!(matches!(first, Some(Gesture { undo: false, .. })));
-        let second = mod_tap(&mut m, T + 500);
-        assert_eq!(
-            second,
-            Some(Gesture {
-                kind: GestureKind::Word,
-                undo: true
-            })
-        );
     }
 
     #[test]
@@ -740,7 +652,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         ));
     }
@@ -762,7 +673,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Phrase,
-                undo: false
             })
         );
     }
@@ -831,17 +741,16 @@ mod tests {
             scancode: 38,
             kind: GestureKind::Word,
         }]);
-        assert_eq!(m.bind(38, T), None);
+        assert_eq!(m.bind(38), None);
         mod_meta(&mut m, T + 10);
-        let g = m.bind(38, T + 20);
+        let g = m.bind(38);
         assert_eq!(
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         );
-        assert_eq!(m.bind(30, T + 30), None);
+        assert_eq!(m.bind(30), None);
         release(&mut m, Key::MetaLeft, T + 40);
     }
 
@@ -858,7 +767,7 @@ mod tests {
         }]);
         mod_meta(&mut m, T);
         assert_eq!(press(&mut m, Key::CtrlLeft, T + 10), None);
-        assert!(m.bind(38, T + 20).is_some());
+        assert!(m.bind(38).is_some());
     }
 
     #[test]
@@ -874,39 +783,13 @@ mod tests {
             kind: GestureKind::Phrase,
         }]);
         mod_meta(&mut m, T);
-        assert_eq!(m.bind(38, T + 10), None);
+        assert_eq!(m.bind(38), None);
         assert_eq!(press(&mut m, Key::ShiftLeft, T + 20), None);
-        let g = m.bind(38, T + 30);
+        let g = m.bind(38);
         assert_eq!(
             g,
             Some(Gesture {
                 kind: GestureKind::Phrase,
-                undo: false
-            })
-        );
-    }
-
-    #[test]
-    fn repeated_bind_undoes() {
-        let mut m = TriggerMachine::new();
-        m.set_binds(vec![Bind {
-            mods: ModSet {
-                meta: true,
-                ..Default::default()
-            },
-            scancode: 38,
-            kind: GestureKind::Word,
-        }]);
-        mod_meta(&mut m, T);
-        assert!(matches!(
-            m.bind(38, T + 10),
-            Some(Gesture { undo: false, .. })
-        ));
-        assert_eq!(
-            m.bind(38, T + 500),
-            Some(Gesture {
-                kind: GestureKind::Word,
-                undo: true
             })
         );
     }
@@ -974,7 +857,6 @@ mod tests {
     fn pending_fires_only_when_free_before_the_deadline() {
         let gesture = Gesture {
             kind: GestureKind::Word,
-            undo: false,
         };
         let pending = PendingGesture::new(gesture, T, PENDING_TIMEOUT_MS);
         assert!(!pending.ready(T, false));
@@ -987,14 +869,12 @@ mod tests {
     fn pending_expires_past_the_deadline() {
         let gesture = Gesture {
             kind: GestureKind::Phrase,
-            undo: true,
         };
         let pending = PendingGesture::new(gesture, T, PENDING_TIMEOUT_MS);
         assert!(!pending.expired(T));
         assert!(!pending.expired(T + PENDING_TIMEOUT_MS));
         assert!(pending.expired(T + PENDING_TIMEOUT_MS + 1));
         assert_eq!(pending.kind, GestureKind::Phrase);
-        assert!(pending.undo);
     }
 
     #[test]
@@ -1003,7 +883,7 @@ mod tests {
         assert_eq!(press(&mut m, Key::MetaLeft, T), None);
         assert_eq!(press(&mut m, Key::MetaLeft, T + 100), None);
         let g = release(&mut m, Key::MetaLeft, T + 150);
-        assert!(matches!(g, Some(Gesture { undo: false, .. })));
+        assert!(matches!(g, Some(Gesture { .. })));
     }
 
     #[test]
@@ -1025,32 +905,6 @@ mod tests {
             g,
             Some(Gesture {
                 kind: GestureKind::Phrase,
-                undo: false
-            })
-        );
-    }
-
-    #[test]
-    fn bind_undo_expires_past_the_window() {
-        let mut m = TriggerMachine::new();
-        m.set_binds(vec![Bind {
-            mods: ModSet {
-                meta: true,
-                ..Default::default()
-            },
-            scancode: 38,
-            kind: GestureKind::Word,
-        }]);
-        mod_meta(&mut m, T);
-        assert!(matches!(
-            m.bind(38, T + 10),
-            Some(Gesture { undo: false, .. })
-        ));
-        assert_eq!(
-            m.bind(38, T + 10 + UNDO_WINDOW_MS + 100),
-            Some(Gesture {
-                kind: GestureKind::Word,
-                undo: false
             })
         );
     }
@@ -1066,14 +920,13 @@ mod tests {
             scancode: 38,
             kind: GestureKind::Word,
         }]);
-        assert_eq!(m.bind(38, T), None);
+        assert_eq!(m.bind(38), None);
         assert_eq!(press(&mut m, Key::CtrlLeft, T + 10), None);
-        let g = m.bind(38, T + 20);
+        let g = m.bind(38);
         assert_eq!(
             g,
             Some(Gesture {
                 kind: GestureKind::Word,
-                undo: false
             })
         );
     }

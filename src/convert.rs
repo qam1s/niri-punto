@@ -1,22 +1,39 @@
 use crate::buffer::BufferEntry;
-use crate::undo::{LayoutCtx, LayoutHop, Reversible, UndoChain};
 use std::fmt;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LayoutHop {
+    pub from: u8,
+    pub target: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LayoutCtx {
+    pub current: u8,
+    pub count: usize,
+}
+
+impl LayoutCtx {
+    pub fn hop(&self) -> Result<LayoutHop, ConversionError> {
+        if self.count < 2 || usize::from(self.current) >= self.count {
+            return Err(ConversionError::Layouts {
+                current: self.current,
+                count: self.count,
+            });
+        }
+        let target = ((usize::from(self.current) + 1) % self.count) as u8;
+        Ok(LayoutHop {
+            from: self.current,
+            target,
+        })
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ConversionPlan {
     pub erase: usize,
     pub hop: LayoutHop,
     pub replay: Vec<BufferEntry>,
-}
-
-impl Reversible for ConversionPlan {
-    fn reversed(&self) -> Self {
-        Self {
-            erase: self.erase,
-            hop: self.hop.swapped(),
-            replay: self.replay.clone(),
-        }
-    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -29,10 +46,18 @@ impl fmt::Display for ConversionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => write!(f, "nothing to convert: trailing word is empty"),
+            Self::Layouts { count: 0, .. } => {
+                write!(
+                    f,
+                    "no keyboard layouts configured: conversion needs at least two"
+                )
+            }
+            Self::Layouts { count: 1, .. } => {
+                write!(f, "only 1 layout configured: conversion needs at least two")
+            }
             Self::Layouts { current, count } => write!(
                 f,
-                "layout {current} is outside niri's first two layouts \
-                 ({count} total): refusing",
+                "layout {current} is outside the configured layouts ({count} total): refusing"
             ),
         }
     }
@@ -54,51 +79,9 @@ pub fn plan_conversion(
     })
 }
 
-pub struct Converter {
-    chain: UndoChain<ConversionPlan>,
-}
-
-impl Converter {
-    pub fn new() -> Self {
-        Self {
-            chain: UndoChain::new(),
-        }
-    }
-
-    pub fn convert(
-        &mut self,
-        entries: &[BufferEntry],
-        current: u8,
-        layout_count: usize,
-    ) -> Result<ConversionPlan, ConversionError> {
-        let plan = plan_conversion(
-            entries,
-            LayoutCtx {
-                current,
-                count: layout_count,
-            },
-        )?;
-        self.chain.remember(plan.clone());
-        Ok(plan)
-    }
-
-    pub fn has_pending_undo(&self) -> bool {
-        self.chain.has_pending_undo()
-    }
-
-    pub fn undo(&mut self) -> Option<ConversionPlan> {
-        self.chain.undo()
-    }
-
-    pub fn invalidate(&mut self) {
-        self.chain.invalidate();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::undo::LayoutCtx;
 
     fn ctx(current: u8, count: usize) -> LayoutCtx {
         LayoutCtx { current, count }
@@ -116,7 +99,7 @@ mod tests {
     }
 
     #[test]
-    fn word_plans_erase_replay_and_other_index() {
+    fn word_plans_erase_replay_and_next_index() {
         let plan = plan_conversion(&word(), ctx(0, 2)).unwrap();
         assert_eq!(plan.erase, 6);
         assert_eq!((plan.hop.from, plan.hop.target), (0, 1));
@@ -124,9 +107,17 @@ mod tests {
     }
 
     #[test]
-    fn conversion_from_second_layout_points_back() {
+    fn two_layouts_toggle_back() {
         let plan = plan_conversion(&word(), ctx(1, 2)).unwrap();
         assert_eq!((plan.hop.from, plan.hop.target), (1, 0));
+    }
+
+    #[test]
+    fn four_layouts_cycle_and_wrap() {
+        for (current, target) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+            let plan = plan_conversion(&word(), ctx(current, 4)).unwrap();
+            assert_eq!((plan.hop.from, plan.hop.target), (current, target));
+        }
     }
 
     #[test]
@@ -150,97 +141,41 @@ mod tests {
     }
 
     #[test]
-    fn conversion_inside_the_pair_survives_extra_layouts() {
-        let plan = plan_conversion(&word(), ctx(0, 3)).unwrap();
-        assert_eq!((plan.hop.from, plan.hop.target), (0, 1));
-        let plan = plan_conversion(&word(), ctx(1, 3)).unwrap();
-        assert_eq!((plan.hop.from, plan.hop.target), (1, 0));
-    }
-
-    #[test]
-    fn third_language_is_refused() {
-        let error = plan_conversion(&word(), ctx(2, 3)).unwrap_err();
+    fn single_layout_setup_is_refused() {
+        let error = plan_conversion(&word(), ctx(0, 1)).unwrap_err();
         assert_eq!(
             error,
             ConversionError::Layouts {
-                current: 2,
-                count: 3,
+                current: 0,
+                count: 1
             }
         );
-        let report = error.to_string();
-        assert!(report.contains('2'), "{report}");
-        assert!(report.contains('3'), "{report}");
+        assert!(error.to_string().contains("only 1 layout"), "{error}");
     }
 
     #[test]
-    fn single_layout_setup_is_refused() {
+    fn no_layouts_setup_is_refused() {
+        let error = plan_conversion(&word(), ctx(0, 0)).unwrap_err();
         assert_eq!(
-            plan_conversion(&word(), ctx(0, 1)),
-            Err(ConversionError::Layouts {
+            error,
+            ConversionError::Layouts {
                 current: 0,
-                count: 1,
-            })
+                count: 0
+            }
         );
+        assert!(error.to_string().contains("no keyboard layouts"), "{error}");
     }
 
     #[test]
     fn out_of_range_current_index_is_refused() {
+        let error = plan_conversion(&word(), ctx(5, 2)).unwrap_err();
         assert_eq!(
-            plan_conversion(&word(), ctx(5, 2)),
-            Err(ConversionError::Layouts {
+            error,
+            ConversionError::Layouts {
                 current: 5,
-                count: 2,
-            })
+                count: 2
+            }
         );
-    }
-
-    #[test]
-    fn undo_reverses_the_hop_keeping_erase_and_replay() {
-        let plan = plan_conversion(&word(), ctx(0, 2)).unwrap();
-        let back = plan.reversed();
-        assert_eq!((back.hop.from, back.hop.target), (1, 0));
-        assert_eq!(back.erase, plan.erase);
-        assert_eq!(back.replay, plan.replay);
-    }
-
-    #[test]
-    fn converter_undo_chain_toggles_convert_undo_redo() {
-        let mut converter = Converter::new();
-        let forward = converter.convert(&word(), 0, 2).unwrap();
-        assert!(converter.has_pending_undo());
-
-        let back = converter.undo().unwrap();
-        assert_eq!(back, forward.reversed());
-
-        let redo = converter.undo().unwrap();
-        assert_eq!(redo, forward);
-    }
-
-    #[test]
-    fn typing_between_invalidates_the_pending_undo() {
-        let mut converter = Converter::new();
-        converter.convert(&word(), 0, 2).unwrap();
-        converter.invalidate();
-        assert!(!converter.has_pending_undo());
-        assert_eq!(converter.undo(), None);
-    }
-
-    #[test]
-    fn failed_conversion_leaves_no_pending_undo() {
-        let mut converter = Converter::new();
-        assert!(converter.convert(&[], 0, 2).is_err());
-        assert!(!converter.has_pending_undo());
-    }
-
-    #[test]
-    fn fresh_conversion_overwrites_the_remembered_step() {
-        let mut converter = Converter::new();
-        converter.convert(&word(), 0, 2).unwrap();
-        let other = [30, 31].map(entry).to_vec();
-        let plan = converter.convert(&other, 1, 2).unwrap();
-        assert_eq!(plan.replay, other);
-        let back = converter.undo().unwrap();
-        assert_eq!((back.hop.from, back.hop.target), (0, 1));
-        assert_eq!(back.replay, other);
+        assert!(error.to_string().contains("layout 5"), "{error}");
     }
 }

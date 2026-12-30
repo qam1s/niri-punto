@@ -9,13 +9,12 @@ mod setup;
 #[cfg(test)]
 mod test_env;
 mod trigger;
-mod undo;
 mod uninstall;
 mod update;
 
 use buffer::{BufferEntry, InputBuffer};
 use control::{ControlKind, ControlRequest};
-use convert::{ConversionPlan, Converter};
+use convert::{ConversionPlan, LayoutCtx, plan_conversion};
 use inject::{Emitter, Injector};
 use ipc::{IpcClient, LayoutBackend};
 use reader::Reader;
@@ -29,14 +28,17 @@ const CONTROL_POLL: Duration = Duration::from_millis(100);
 fn usage() -> ! {
     eprintln!("usage: niri-punto <command> [options]");
     eprintln!("  run [--input-dir DIR]  start the daemon (single instance)");
-    eprintln!("  convert-word           ask the running daemon to convert the last word");
+    eprintln!(
+        "  convert-word-or-switch-layout ask the running daemon to convert the last word, or switch layout"
+    );
+    eprintln!("  convert-phrase         ask the running daemon to convert the whole phrase");
     eprintln!("  setup [--no-udev] [--dry-run]  register this binary, install unit, udev rule");
     eprintln!("  uninstall [--no-udev] [--dry-run]  remove binary, unit, udev rule, cargo copy");
     eprintln!("  update [--dry-run]              install the released crates.io build and restart");
     eprintln!("  update-dev [--dry-run]          install the freshest main build and restart");
     eprintln!("  doctor                 check devices, permissions, socket, layouts");
     eprintln!("  version                print the daemon version");
-    eprintln!("niri binds (e.g. Mod+L) use the convert-word subcommand.");
+    eprintln!("niri binds use the convert-word-or-switch-layout or convert-phrase subcommands.");
     std::process::exit(2);
 }
 
@@ -95,17 +97,27 @@ fn wait_for_barrier(ipc: &mut impl LayoutBackend, target: u8) -> bool {
     }
 }
 
+fn do_switch(ipc: &mut impl LayoutBackend) -> Result<String, String> {
+    let (current, count, _) = ipc
+        .current_layout()
+        .map_err(|error| format!("layout read failed: {error}"))?;
+    let hop = (LayoutCtx { current, count })
+        .hop()
+        .map_err(|error| error.to_string())?;
+    ipc.switch_to(hop.target)
+        .map_err(|error| format!("layout switch failed: {error}"))?;
+    Ok(format!("switched to layout {}", hop.target))
+}
+
 fn do_convert(
     entries: &[BufferEntry],
-    converter: &mut Converter,
     ipc: &mut impl LayoutBackend,
     injector: &mut impl Emitter,
 ) -> Result<String, String> {
     let (current, count, _) = ipc
         .current_layout()
         .map_err(|error| format!("layout read failed: {error}"))?;
-    let plan = converter
-        .convert(entries, current, count)
+    let plan = plan_conversion(entries, LayoutCtx { current, count })
         .map_err(|error| format!("skipped ({error})"))?;
     let detail = format!(
         "erase {} then replay after layout {} (from {current})",
@@ -117,27 +129,20 @@ fn do_convert(
     Ok(detail)
 }
 
-fn do_undo(
-    converter: &mut Converter,
-    ipc: &mut impl LayoutBackend,
-    injector: &mut impl Emitter,
-) -> Option<String> {
-    let plan = converter.undo()?;
-    let detail = format!(
-        "erase {} then replay after layout {}",
-        plan.erase, plan.hop.target
-    );
-    apply_plan(ipc, injector, &plan);
-    Some(detail)
-}
-
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (command, rest) = match raw.first().map(String::as_str) {
         None | Some("--input-dir") => ("run", raw.as_slice()),
         Some("--version") | Some("-V") => version(),
-        Some("run") | Some("convert-word") | Some("setup") | Some("uninstall") | Some("update")
-        | Some("update-dev") | Some("doctor") | Some("version") => (raw[0].as_str(), &raw[1..]),
+        Some("run")
+        | Some("convert-word-or-switch-layout")
+        | Some("convert-phrase")
+        | Some("setup")
+        | Some("uninstall")
+        | Some("update")
+        | Some("update-dev")
+        | Some("doctor")
+        | Some("version") => (raw[0].as_str(), &raw[1..]),
         _ => usage(),
     };
     match command {
@@ -236,11 +241,17 @@ fn main() {
             }
             run(input_dir);
         }
-        "convert-word" => {
+        "convert-word-or-switch-layout" => {
             if !rest.is_empty() {
                 usage();
             }
-            client(ControlKind::Word);
+            client(ControlKind::WordOrSwitch);
+        }
+        "convert-phrase" => {
+            if !rest.is_empty() {
+                usage();
+            }
+            client(ControlKind::Phrase);
         }
         _ => usage(),
     }
@@ -324,7 +335,6 @@ fn run(input_dir: PathBuf) {
     triggers.set_binds(Vec::new());
     triggers.set_pair_base(GestureKind::Phrase);
     let mut buffer = InputBuffer::default();
-    let mut converter = Converter::new();
     let mut pending: Option<PendingGesture> = None;
     let mut last_focus: Option<Option<u64>> = None;
     let mut focus_broken = false;
@@ -340,7 +350,6 @@ fn run(input_dir: PathBuf) {
                 let mut daemon = Daemon {
                     triggers: &mut triggers,
                     buffer: &mut buffer,
-                    converter: &mut converter,
                     ipc: &mut ipc,
                     injector: &mut injector,
                 };
@@ -357,7 +366,6 @@ fn run(input_dir: PathBuf) {
             let mut daemon = Daemon {
                 triggers: &mut triggers,
                 buffer: &mut buffer,
-                converter: &mut converter,
                 ipc: &mut ipc,
                 injector: &mut injector,
             };
@@ -382,18 +390,17 @@ fn handle_control(
     let Daemon {
         triggers,
         buffer,
-        converter,
         ipc,
         injector,
     } = daemon;
     if !triggers.modifiers_free() {
-        *pending = Some(triggers.stage(
-            Gesture {
-                kind: GestureKind::Word,
-                undo: false,
-            },
-            now_ms,
-        ));
+        let kind = match request.kind {
+            ControlKind::WordOrSwitch => GestureKind::Word,
+            ControlKind::Phrase => GestureKind::Phrase,
+        };
+        let mut staged = triggers.stage(Gesture { kind }, now_ms);
+        staged.deferred_control = true;
+        *pending = Some(staged);
         eprintln!(
             "control: {} deferred until modifiers release",
             request.kind.as_line().trim()
@@ -404,11 +411,23 @@ fn handle_control(
         return;
     }
     let answer = match request.kind {
-        ControlKind::Word => {
+        ControlKind::WordOrSwitch => {
             let word = buffer.trailing_word(reader::is_word_boundary).to_vec();
-            match do_convert(&word, converter, &mut **ipc, &mut **injector) {
-                Ok(detail) => format!("ok bind-word: {detail}"),
-                Err(detail) => format!("err bind-word: {detail}"),
+            let result = if word.is_empty() {
+                do_switch(&mut **ipc)
+            } else {
+                do_convert(&word, &mut **ipc, &mut **injector)
+            };
+            match result {
+                Ok(detail) => format!("ok bind-word-or-switch-layout: {detail}"),
+                Err(detail) => format!("err bind-word-or-switch-layout: {detail}"),
+            }
+        }
+        ControlKind::Phrase => {
+            let phrase = buffer.phrase().to_vec();
+            match do_convert(&phrase, &mut **ipc, &mut **injector) {
+                Ok(detail) => format!("ok bind-phrase: {detail}"),
+                Err(detail) => format!("err bind-phrase: {detail}"),
             }
         }
     };
@@ -419,7 +438,6 @@ fn handle_control(
 struct Daemon<'a, I: Emitter, L: LayoutBackend> {
     triggers: &'a mut TriggerMachine,
     buffer: &'a mut InputBuffer,
-    converter: &'a mut Converter,
     ipc: &'a mut L,
     injector: &'a mut I,
 }
@@ -436,7 +454,6 @@ fn note_focus(
             if let Some(old) = last_focus.replace(focus) {
                 if old != focus {
                     daemon.buffer.clear();
-                    daemon.converter.invalidate();
                     *pending = None;
                     eprintln!("focus: window changed ({old:?} -> {focus:?}), buffer cleared");
                 }
@@ -469,61 +486,68 @@ fn handle_key_at(
     let Daemon {
         triggers,
         buffer,
-        converter,
         ipc,
         injector,
     } = daemon;
     let key = reader::classify(raw.scancode);
 
     let bind = (raw.value == 1)
-        .then(|| triggers.bind(raw.scancode, now_ms))
+        .then(|| triggers.bind(raw.scancode))
         .flatten();
     if let Some(gesture) = bind {
         *pending = Some(triggers.stage(gesture, now_ms));
     } else if reader::is_typing_key(key, raw.value) {
-        converter.invalidate();
-        *pending = None;
-        if reader::is_backspace(raw.scancode) {
-            if triggers.ctrl_held() {
-                buffer.pop_word(reader::is_word_boundary);
+        // The key that triggered a niri bind is not text; keep the buffered
+        // word or phrase for the deferred control request.
+        let deferred_control = pending
+            .as_ref()
+            .is_some_and(|pending| pending.deferred_control);
+        if !deferred_control {
+            *pending = None;
+            if triggers.meta_held() {
+                // Keep the buffer: this may be the key of a niri bind that
+                // runs convert-word-or-switch-layout or convert-phrase via the control socket.
+            } else if reader::is_backspace(raw.scancode) {
+                if triggers.ctrl_held() {
+                    buffer.pop_word(reader::is_word_boundary);
+                } else {
+                    buffer.pop();
+                }
+            } else if triggers.ctrl_held()
+                && !triggers.shift_held()
+                && reader::is_copy_key(raw.scancode)
+            {
+            } else if reader::is_navigation(raw.scancode) {
+                buffer.clear();
+                if raw.value == 1 {
+                    eprintln!("buffer: cleared (cursor moved)");
+                }
+            } else if reader::is_function(raw.scancode)
+                || reader::is_caps_lock(raw.scancode)
+                || triggers.menu_alt_held()
+                || triggers.ctrl_held()
+            {
+                buffer.clear();
+                if raw.value == 1 {
+                    eprintln!("buffer: cleared (shortcut or action key)");
+                }
             } else {
-                buffer.pop();
-            }
-        } else if triggers.ctrl_held()
-            && !triggers.shift_held()
-            && reader::is_copy_key(raw.scancode)
-        {
-        } else if reader::is_navigation(raw.scancode) {
-            buffer.clear();
-            if raw.value == 1 {
-                eprintln!("buffer: cleared (cursor moved)");
-            }
-        } else if reader::is_function(raw.scancode)
-            || reader::is_caps_lock(raw.scancode)
-            || triggers.meta_held()
-            || triggers.menu_alt_held()
-            || triggers.ctrl_held()
-        {
-            buffer.clear();
-            if raw.value == 1 {
-                eprintln!("buffer: cleared (shortcut or action key)");
-            }
-        } else {
-            if raw.value == 1 {
-                if reader::is_reset(raw.scancode) {
-                    buffer.clear();
-                    eprintln!("buffer: cleared (esc)");
+                if raw.value == 1 {
+                    if reader::is_reset(raw.scancode) {
+                        buffer.clear();
+                        eprintln!("buffer: cleared (esc)");
+                    } else {
+                        buffer.push(reader::buffer_entry_for(
+                            raw.scancode,
+                            triggers.shift_held(),
+                        ));
+                    }
                 } else {
                     buffer.push(reader::buffer_entry_for(
                         raw.scancode,
                         triggers.shift_held(),
                     ));
                 }
-            } else {
-                buffer.push(reader::buffer_entry_for(
-                    raw.scancode,
-                    triggers.shift_held(),
-                ));
             }
         }
     }
@@ -547,27 +571,17 @@ fn handle_key_at(
     }
     match staged.kind {
         GestureKind::Word => {
-            if staged.undo && converter.has_pending_undo() {
-                if let Some(detail) = do_undo(converter, &mut **ipc, &mut **injector) {
-                    eprintln!("undo: {detail}");
-                }
-                return;
-            }
-            if staged.tap && buffer.trailing_word(reader::is_word_boundary).is_empty() {
-                match ipc.current_layout() {
-                    Ok((current, _, _)) => {
-                        let target = if current == 0 { 1 } else { 0 };
-                        match ipc.switch_to(target) {
-                            Ok(()) => eprintln!("tap: no text, switched to layout {target}"),
-                            Err(error) => eprintln!("tap: layout switch failed: {error}"),
-                        }
-                    }
-                    Err(error) => eprintln!("tap: layout read failed: {error}"),
+            if (staged.tap || staged.deferred_control)
+                && buffer.trailing_word(reader::is_word_boundary).is_empty()
+            {
+                match do_switch(&mut **ipc) {
+                    Ok(detail) => eprintln!("tap: no text, {detail}"),
+                    Err(detail) => eprintln!("tap: {detail}"),
                 }
                 return;
             }
             let word = buffer.trailing_word(reader::is_word_boundary).to_vec();
-            match do_convert(&word, converter, &mut **ipc, &mut **injector) {
+            match do_convert(&word, &mut **ipc, &mut **injector) {
                 Ok(detail) => {
                     eprintln!("convert: {detail}");
                 }
@@ -575,14 +589,8 @@ fn handle_key_at(
             }
         }
         GestureKind::Phrase => {
-            if staged.undo && converter.has_pending_undo() {
-                if let Some(detail) = do_undo(converter, &mut **ipc, &mut **injector) {
-                    eprintln!("undo: {detail}");
-                }
-                return;
-            }
             let phrase = buffer.phrase().to_vec();
-            match do_convert(&phrase, converter, &mut **ipc, &mut **injector) {
+            match do_convert(&phrase, &mut **ipc, &mut **injector) {
                 Ok(detail) => eprintln!("phrase: {detail}"),
                 Err(detail) => eprintln!("phrase: {detail}"),
             }
@@ -702,7 +710,6 @@ mod tests {
     struct Harness {
         triggers: TriggerMachine,
         buffer: InputBuffer,
-        converter: Converter,
         ipc: FakeLayouts,
         injector: FakeEmitter,
         pending: Option<PendingGesture>,
@@ -716,7 +723,6 @@ mod tests {
             Self {
                 triggers: TriggerMachine::new(),
                 buffer: InputBuffer::default(),
-                converter: Converter::new(),
                 ipc: FakeLayouts {
                     current: 0,
                     count: 2,
@@ -743,7 +749,6 @@ mod tests {
             let mut daemon = Daemon {
                 triggers: &mut self.triggers,
                 buffer: &mut self.buffer,
-                converter: &mut self.converter,
                 ipc: &mut self.ipc,
                 injector: &mut self.injector,
             };
@@ -754,7 +759,6 @@ mod tests {
             let mut daemon = Daemon {
                 triggers: &mut self.triggers,
                 buffer: &mut self.buffer,
-                converter: &mut self.converter,
                 ipc: &mut self.ipc,
                 injector: &mut self.injector,
             };
@@ -816,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_change_clears_buffer_cancels_undo_and_drops_pending() {
+    fn focus_change_clears_buffer_and_drops_pending() {
         use crate::trigger::{Gesture, GestureKind};
 
         let mut h = Harness::new();
@@ -824,22 +828,18 @@ mod tests {
         h.check_focus();
         assert!(!h.buffer.phrase().is_empty());
         h.double_shift(T + 500);
-        assert!(h.converter.has_pending_undo());
         h.pending = Some(h.triggers.stage(
             Gesture {
                 kind: GestureKind::Word,
-                undo: false,
             },
             h.now,
         ));
         h.check_focus();
         assert!(!h.buffer.phrase().is_empty());
-        assert!(h.converter.has_pending_undo());
         assert!(h.pending.is_some());
         h.ipc.focus = Some(99);
         h.check_focus();
         assert!(h.buffer.phrase().is_empty());
-        assert!(!h.converter.has_pending_undo());
         assert!(h.pending.is_none());
     }
 
@@ -871,7 +871,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             WORD.to_vec()
         );
-        assert!(h.converter.has_pending_undo());
     }
 
     #[test]
@@ -1004,19 +1003,22 @@ mod tests {
     }
 
     #[test]
-    fn meta_letter_clears_without_gesturing() {
-        let mut h = Harness::new();
-        h.type_word(T);
-        h.at(T + 500, SUPER, 1);
-        h.tap(T + 520, KEY_L);
-        h.at(T + 540, SUPER, 0);
-        assert!(h.buffer.phrase().is_empty());
-        assert!(h.injector.erases.is_empty());
-        assert!(h.ipc.switches.is_empty());
+    fn meta_keys_keep_buffer_without_gesturing() {
+        for key in [KEY_L, F5, LEFT] {
+            let mut h = Harness::new();
+            h.type_word(T);
+            h.at(T + 500, SUPER, 1);
+            h.tap(T + 520, key);
+            h.at(T + 540, SUPER, 0);
+            let codes: Vec<u16> = h.buffer.phrase().iter().map(|e| e.scancode).collect();
+            assert_eq!(codes, WORD.to_vec(), "key {key}");
+            assert!(h.injector.erases.is_empty(), "key {key}");
+            assert!(h.ipc.switches.is_empty(), "key {key}");
+        }
     }
 
     #[test]
-    fn repeated_gesture_undoes() {
+    fn repeated_gesture_cycles_layouts() {
         let mut h = Harness::new();
         h.type_word(T);
         h.double_shift(T + 500);
@@ -1027,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn typing_between_cancels_undo_and_converts_fresh() {
+    fn typing_between_converts_fresh_from_current_layout() {
         let mut h = Harness::new();
         h.type_word(T);
         h.double_shift(T + 500);
@@ -1067,19 +1069,19 @@ mod tests {
         let mut h = Harness::new();
         h.type_word(T);
         h.at(T + 500, SUPER, 1);
+        h.at(T + 510, 38, 1);
         let now = h.now;
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let mut daemon = Daemon {
                 triggers: &mut h.triggers,
                 buffer: &mut h.buffer,
-                converter: &mut h.converter,
                 ipc: &mut h.ipc,
                 injector: &mut h.injector,
             };
             handle_control(
                 ControlRequest {
-                    kind: ControlKind::Word,
+                    kind: ControlKind::WordOrSwitch,
                     reply: tx,
                 },
                 now,
@@ -1097,6 +1099,7 @@ mod tests {
             h.injector.erases
         );
         assert!(h.ipc.switches.is_empty());
+        h.at(T + 520, 38, 0);
         h.at(T + 600, SUPER, 0);
         assert_eq!(h.ipc.switches, vec![1]);
         assert_eq!(h.injector.erases, vec![6]);
@@ -1142,7 +1145,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_bind_undoes() {
+    fn repeated_bind_cycles_layouts() {
         let mut h = Harness::new();
         mod_l(&mut h.triggers);
         h.type_word(T);
@@ -1159,7 +1162,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_tap_toggles_layout() {
+    fn empty_tap_cycles_two_layouts() {
         let mut h = Harness::new();
         h.at(T, SUPER, 1);
         h.at(T + 100, SUPER, 0);
@@ -1168,6 +1171,50 @@ mod tests {
         h.at(T + 500, SUPER, 1);
         h.at(T + 600, SUPER, 0);
         assert_eq!(h.ipc.switches, vec![1, 0]);
+    }
+
+    #[test]
+    fn single_layout_tap_and_conversion_do_nothing() {
+        let mut h = Harness::new();
+        h.ipc.count = 1;
+        h.ipc.names = vec!["us".to_string()];
+        h.at(T, SUPER, 1);
+        h.at(T + 100, SUPER, 0);
+        h.type_word(T + 400);
+        h.double_shift(T + 900);
+        assert!(h.ipc.switches.is_empty());
+        assert!(h.injector.erases.is_empty());
+        assert!(h.injector.replays.is_empty());
+    }
+
+    #[test]
+    fn no_layouts_tap_and_conversion_do_nothing() {
+        let mut h = Harness::new();
+        h.ipc.count = 0;
+        h.ipc.names.clear();
+        h.at(T, SUPER, 1);
+        h.at(T + 100, SUPER, 0);
+        h.type_word(T + 400);
+        h.double_shift(T + 900);
+        assert!(h.ipc.switches.is_empty());
+        assert!(h.injector.erases.is_empty());
+        assert!(h.injector.replays.is_empty());
+    }
+
+    #[test]
+    fn empty_tap_cycles_four_layouts() {
+        let mut h = Harness::new();
+        h.ipc.count = 4;
+        h.ipc.names = ["us", "ru", "de", "fr"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        for i in 0..4 {
+            h.at(T + i * 400, SUPER, 1);
+            h.at(T + i * 400 + 100, SUPER, 0);
+        }
+        assert_eq!(h.ipc.switches, vec![1, 2, 3, 0]);
+        assert!(h.injector.erases.is_empty());
     }
 
     #[test]
@@ -1214,11 +1261,10 @@ mod tests {
         assert_eq!(h.ipc.switches, vec![1]);
         assert_eq!(h.injector.erases, vec![6]);
         assert_eq!(h.injector.replays.len(), 1);
-        assert!(h.converter.has_pending_undo());
     }
 
     #[test]
-    fn repeated_mod_tap_undoes() {
+    fn repeated_mod_tap_cycles_layouts() {
         let mut h = Harness::new();
         h.type_word(T);
         h.at(T + 500, SUPER, 1);
@@ -1227,6 +1273,24 @@ mod tests {
         h.at(T + 1000, SUPER, 0);
         assert_eq!(h.ipc.switches, vec![1, 0]);
         assert_eq!(h.injector.erases, vec![6, 6]);
+    }
+
+    #[test]
+    fn repeated_mod_tap_cycles_four_layouts() {
+        let mut h = Harness::new();
+        h.ipc.count = 4;
+        h.ipc.names = ["us", "ru", "de", "fr"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        h.type_word(T);
+        for i in 0..4 {
+            h.at(T + 500 + i * 400, SUPER, 1);
+            h.at(T + 600 + i * 400, SUPER, 0);
+        }
+        assert_eq!(h.ipc.switches, vec![1, 2, 3, 0]);
+        assert_eq!(h.injector.erases, vec![6, 6, 6, 6]);
+        assert_eq!(h.injector.replays.len(), 4);
     }
 
     #[test]
@@ -1248,7 +1312,14 @@ mod tests {
         h.type_word(T);
         h.injector.fail_erase = true;
         let word = h.buffer.trailing_word(reader::is_word_boundary).to_vec();
-        let plan = h.converter.convert(&word, h.ipc.current, 2).unwrap();
+        let plan = plan_conversion(
+            &word,
+            LayoutCtx {
+                current: h.ipc.current,
+                count: h.ipc.count,
+            },
+        )
+        .unwrap();
         assert!(!apply_plan(&mut h.ipc, &mut h.injector, &plan));
         assert!(h.ipc.switches.is_empty());
     }
@@ -1259,7 +1330,14 @@ mod tests {
         h.type_word(T);
         h.ipc.fail_switch = true;
         let word = h.buffer.trailing_word(reader::is_word_boundary).to_vec();
-        let plan = h.converter.convert(&word, h.ipc.current, 2).unwrap();
+        let plan = plan_conversion(
+            &word,
+            LayoutCtx {
+                current: h.ipc.current,
+                count: h.ipc.count,
+            },
+        )
+        .unwrap();
         assert!(!apply_plan(&mut h.ipc, &mut h.injector, &plan));
         assert_eq!(h.injector.erases, vec![6]);
         assert!(h.injector.replays.is_empty());
@@ -1271,7 +1349,14 @@ mod tests {
         h.type_word(T);
         h.injector.fail_replay = true;
         let word = h.buffer.trailing_word(reader::is_word_boundary).to_vec();
-        let plan = h.converter.convert(&word, h.ipc.current, 2).unwrap();
+        let plan = plan_conversion(
+            &word,
+            LayoutCtx {
+                current: h.ipc.current,
+                count: h.ipc.count,
+            },
+        )
+        .unwrap();
         assert!(!apply_plan(&mut h.ipc, &mut h.injector, &plan));
         assert_eq!(h.ipc.switches, vec![1]);
     }
@@ -1284,7 +1369,14 @@ mod tests {
         h.ipc.sticky_switch = true;
         h.ipc.fail_current = true;
         let word = h.buffer.trailing_word(reader::is_word_boundary).to_vec();
-        let plan = h.converter.convert(&word, h.ipc.current, 2).unwrap();
+        let plan = plan_conversion(
+            &word,
+            LayoutCtx {
+                current: h.ipc.current,
+                count: h.ipc.count,
+            },
+        )
+        .unwrap();
         assert!(plan.hop.target != h.ipc.current);
         assert!(!apply_plan(&mut h.ipc, &mut h.injector, &plan));
     }
@@ -1386,10 +1478,9 @@ mod tests {
         h.type_word(T);
         h.ipc.fail_current = true;
         let word = h.buffer.trailing_word(reader::is_word_boundary).to_vec();
-        let mut converter = Converter::new();
         let mut injector = FakeEmitter::default();
         assert!(
-            do_convert(&word, &mut converter, &mut h.ipc, &mut injector)
+            do_convert(&word, &mut h.ipc, &mut injector)
                 .unwrap_err()
                 .contains("layout read failed")
         );
@@ -1401,11 +1492,11 @@ mod tests {
         h.type_word(T);
         h.injector.fail_erase = true;
         let word = h.buffer.trailing_word(reader::is_word_boundary).to_vec();
-        assert!(do_convert(&word, &mut h.converter, &mut h.ipc, &mut h.injector).is_err());
+        assert!(do_convert(&word, &mut h.ipc, &mut h.injector).is_err());
     }
 
     #[test]
-    fn control_word_converts_immediately_when_free() {
+    fn control_word_or_switch_converts_immediately_when_free() {
         let mut h = Harness::new();
         h.type_word(T);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1413,13 +1504,12 @@ mod tests {
             let mut daemon = Daemon {
                 triggers: &mut h.triggers,
                 buffer: &mut h.buffer,
-                converter: &mut h.converter,
                 ipc: &mut h.ipc,
                 injector: &mut h.injector,
             };
             handle_control(
                 ControlRequest {
-                    kind: ControlKind::Word,
+                    kind: ControlKind::WordOrSwitch,
                     reply: tx,
                 },
                 h.now,
@@ -1428,26 +1518,96 @@ mod tests {
             );
         }
         let answer = rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(answer.starts_with("ok bind-word"), "{answer}");
+        assert!(
+            answer.starts_with("ok bind-word-or-switch-layout"),
+            "{answer}"
+        );
         assert_eq!(h.ipc.switches, vec![1]);
         assert_eq!(h.injector.erases, vec![6]);
     }
 
     #[test]
-    fn control_word_reports_empty_buffer() {
+    fn control_phrase_converts_full_buffer() {
+        let mut h = Harness::new();
+        h.type_word(T);
+        h.tap(T + 200, KeyCode::KEY_SPACE.code());
+        h.type_word(T + 400);
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut daemon = Daemon {
+                triggers: &mut h.triggers,
+                buffer: &mut h.buffer,
+                ipc: &mut h.ipc,
+                injector: &mut h.injector,
+            };
+            handle_control(
+                ControlRequest {
+                    kind: ControlKind::Phrase,
+                    reply: tx,
+                },
+                h.now,
+                &mut daemon,
+                &mut h.pending,
+            );
+        }
+        let answer = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(answer.starts_with("ok bind-phrase"), "{answer}");
+        assert_eq!(h.ipc.switches, vec![1]);
+        assert_eq!(h.injector.erases, vec![13]);
+        assert_eq!(h.injector.replays.len(), 1);
+    }
+
+    #[test]
+    fn control_phrase_while_modifiers_held_converts_whole_phrase_on_release() {
+        let mut h = Harness::new();
+        h.type_word(T);
+        h.tap(T + 200, KeyCode::KEY_SPACE.code());
+        h.type_word(T + 400);
+        h.at(T + 700, SUPER, 1);
+        h.at(T + 710, 38, 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut daemon = Daemon {
+                triggers: &mut h.triggers,
+                buffer: &mut h.buffer,
+                ipc: &mut h.ipc,
+                injector: &mut h.injector,
+            };
+            handle_control(
+                ControlRequest {
+                    kind: ControlKind::Phrase,
+                    reply: tx,
+                },
+                h.now,
+                &mut daemon,
+                &mut h.pending,
+            );
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "ok deferred until modifiers release"
+        );
+        assert!(h.ipc.switches.is_empty());
+        h.at(T + 720, 38, 0);
+        h.at(T + 750, SUPER, 0);
+        assert_eq!(h.ipc.switches, vec![1]);
+        assert_eq!(h.injector.erases, vec![13]);
+    }
+
+    #[test]
+    fn control_word_or_switch_switches_layout_when_empty() {
         let mut h = Harness::new();
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let mut daemon = Daemon {
                 triggers: &mut h.triggers,
                 buffer: &mut h.buffer,
-                converter: &mut h.converter,
                 ipc: &mut h.ipc,
                 injector: &mut h.injector,
             };
             handle_control(
                 ControlRequest {
-                    kind: ControlKind::Word,
+                    kind: ControlKind::WordOrSwitch,
                     reply: tx,
                 },
                 h.now,
@@ -1456,8 +1616,45 @@ mod tests {
             );
         }
         let answer = rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(answer.starts_with("err bind-word"), "{answer}");
+        assert!(
+            answer.starts_with("ok bind-word-or-switch-layout"),
+            "{answer}"
+        );
+        assert_eq!(h.ipc.switches, vec![1]);
+        assert!(h.injector.erases.is_empty());
+    }
+
+    #[test]
+    fn control_word_or_switch_while_modifiers_held_switches_on_release() {
+        let mut h = Harness::new();
+        h.at(T, SUPER, 1);
+        let now = h.now;
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut daemon = Daemon {
+                triggers: &mut h.triggers,
+                buffer: &mut h.buffer,
+                ipc: &mut h.ipc,
+                injector: &mut h.injector,
+            };
+            handle_control(
+                ControlRequest {
+                    kind: ControlKind::WordOrSwitch,
+                    reply: tx,
+                },
+                now,
+                &mut daemon,
+                &mut h.pending,
+            );
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "ok deferred until modifiers release"
+        );
         assert!(h.ipc.switches.is_empty());
+        h.at(T + 50, SUPER, 0);
+        assert_eq!(h.ipc.switches, vec![1]);
+        assert!(h.injector.erases.is_empty());
     }
 
     #[test]
@@ -1485,7 +1682,6 @@ mod tests {
         h.pending = Some(h.triggers.stage(
             Gesture {
                 kind: GestureKind::Word,
-                undo: false,
             },
             h.now,
         ));
@@ -1515,7 +1711,7 @@ mod tests {
     }
 
     #[test]
-    fn repeated_phrase_gesture_undoes() {
+    fn repeated_phrase_gesture_cycles_layouts() {
         let mut h = Harness::new();
         h.triggers.set_pair_base(GestureKind::Phrase);
         h.type_word(T);
@@ -1557,7 +1753,6 @@ mod tests {
             let mut daemon = Daemon {
                 triggers: &mut h.triggers,
                 buffer: &mut h.buffer,
-                converter: &mut h.converter,
                 ipc: &mut h.ipc,
                 injector: &mut h.injector,
             };
@@ -1565,20 +1760,5 @@ mod tests {
         }
         let codes: Vec<u16> = h.buffer.phrase().iter().map(|e| e.scancode).collect();
         assert_eq!(codes, vec![KEY_A]);
-    }
-
-    #[test]
-    fn undo_path_reports_replay_detail() {
-        let mut h = Harness::new();
-        h.type_word(T);
-        h.double_shift(T + 500);
-        assert!(h.converter.has_pending_undo());
-        let mut injector = FakeEmitter::default();
-        let detail = do_undo(&mut h.converter, &mut h.ipc, &mut injector);
-        assert!(detail.is_some());
-        assert!(h.converter.has_pending_undo());
-        let mut fresh = Converter::new();
-        let mut injector = FakeEmitter::default();
-        assert_eq!(do_undo(&mut fresh, &mut h.ipc, &mut injector), None);
     }
 }

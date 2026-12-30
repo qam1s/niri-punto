@@ -6,20 +6,23 @@ use std::sync::mpsc::Sender;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ControlKind {
-    Word,
+    WordOrSwitch,
+    Phrase,
 }
 
 impl ControlKind {
     pub fn as_line(self) -> &'static str {
         match self {
-            Self::Word => "convert-word\n",
+            Self::WordOrSwitch => "convert-word-or-switch-layout\n",
+            Self::Phrase => "convert-phrase\n",
         }
     }
 }
 
 pub fn parse_request(line: &str) -> Option<ControlKind> {
     match line.trim() {
-        "convert-word" => Some(ControlKind::Word),
+        "convert-word-or-switch-layout" => Some(ControlKind::WordOrSwitch),
+        "convert-phrase" => Some(ControlKind::Phrase),
         _ => None,
     }
 }
@@ -122,25 +125,33 @@ mod tests {
 
     #[test]
     fn known_commands_parse_with_or_without_newline() {
-        assert_eq!(parse_request("convert-word"), Some(ControlKind::Word));
-        assert_eq!(parse_request("convert-word\n"), Some(ControlKind::Word));
+        assert_eq!(
+            parse_request("convert-word-or-switch-layout"),
+            Some(ControlKind::WordOrSwitch)
+        );
+        assert_eq!(
+            parse_request("convert-word-or-switch-layout\n"),
+            Some(ControlKind::WordOrSwitch)
+        );
+        assert_eq!(parse_request("convert-phrase"), Some(ControlKind::Phrase));
+        assert_eq!(parse_request("convert-phrase\n"), Some(ControlKind::Phrase));
         assert_eq!(parse_request("convert-selection\n"), None);
     }
 
     #[test]
     fn unknown_commands_are_rejected() {
         assert_eq!(parse_request(""), None);
-        assert_eq!(parse_request("convert-word extra"), None);
-        assert_eq!(parse_request("CONVERT-WORD"), None);
+        assert_eq!(parse_request("convert-word"), None);
+        assert_eq!(parse_request("convert-word-or-switch-layout extra"), None);
+        assert_eq!(parse_request("CONVERT-WORD-OR-SWITCH"), None);
         assert_eq!(parse_request("doctor"), None);
     }
 
     #[test]
     fn request_lines_roundtrip_through_parse() {
-        assert_eq!(
-            parse_request(ControlKind::Word.as_line()),
-            Some(ControlKind::Word)
-        );
+        for kind in [ControlKind::WordOrSwitch, ControlKind::Phrase] {
+            assert_eq!(parse_request(kind.as_line()), Some(kind));
+        }
     }
 
     #[test]
@@ -192,7 +203,9 @@ mod tests {
         drop(_rx);
         let thread = std::thread::spawn(move || serve_one(server, &tx));
         let mut client = client;
-        client.write_all(b"convert-word\n").unwrap();
+        client
+            .write_all(b"convert-word-or-switch-layout\n")
+            .unwrap();
         assert_eq!(recv_line(&client), "err daemon is shutting down");
         thread.join().unwrap();
     }
@@ -203,7 +216,9 @@ mod tests {
         let (tx, rx) = channel::<ControlRequest>();
         let thread = std::thread::spawn(move || serve_one(server, &tx));
         let mut client = client;
-        client.write_all(b"convert-word\n").unwrap();
+        client
+            .write_all(b"convert-word-or-switch-layout\n")
+            .unwrap();
         let request = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(request.reply);
         assert_eq!(recv_line(&client), "err daemon is shutting down");
@@ -234,15 +249,17 @@ mod tests {
     }
 
     #[test]
-    fn word_request_is_forwarded_and_answer_relayed() {
+    fn word_or_switch_request_is_forwarded_and_answer_relayed() {
         let (client, server) = PairStream::pair().unwrap();
         let (tx, rx) = channel::<ControlRequest>();
         let thread = std::thread::spawn(move || serve_one(server, &tx));
 
         let mut client = client;
-        client.write_all(b"convert-word\n").unwrap();
+        client
+            .write_all(b"convert-word-or-switch-layout\n")
+            .unwrap();
         let request = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(request.kind, ControlKind::Word);
+        assert_eq!(request.kind, ControlKind::WordOrSwitch);
         request
             .reply
             .send("ok erase 6 then replay".to_string())
@@ -300,12 +317,15 @@ mod tests {
             let request = rx.recv_timeout(Duration::from_secs(5)).unwrap();
             request.reply.send("ok converted".to_string()).unwrap();
         });
-        assert_eq!(send(&path, ControlKind::Word).unwrap(), "ok converted");
+        assert_eq!(
+            send(&path, ControlKind::WordOrSwitch).unwrap(),
+            "ok converted"
+        );
         relay.join().unwrap();
         thread.join().unwrap();
 
         let missing = test_socket("missing-10");
-        assert!(send(&missing, ControlKind::Word).is_err());
+        assert!(send(&missing, ControlKind::WordOrSwitch).is_err());
         let _ = std::fs::remove_file(&path);
     }
 
