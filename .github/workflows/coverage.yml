@@ -22,7 +22,7 @@ jobs:
           import xml.etree.ElementTree as ET
           tree = ET.parse("/tmp/coverage/cobertura.xml")
           pct = float(tree.getroot().attrib["line-rate"]) * 100.0
-          value = f"{pct:.1f}".rstrip("0").rstrip(".") + "%"
+          value = f"{round(pct)}%"
           color = "yellow"
           with open("coverage.json", "w") as f:
               json.dump({"schemaVersion": 1, "label": "coverage", "message": value, "color": color}, f)
